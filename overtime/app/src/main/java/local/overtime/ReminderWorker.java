@@ -1,6 +1,7 @@
 package local.overtime;
 
 import android.Manifest;
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -12,12 +13,15 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.Log;
 
 import androidx.annotation.NonNull;
-import androidx.work.Data;
-import androidx.work.ExistingPeriodicWorkPolicy;
-import androidx.work.PeriodicWorkRequest;
+import androidx.work.BackoffPolicy;
+import androidx.work.Constraints;
+import androidx.work.ExistingWorkPolicy;
+import androidx.work.NetworkType;
+import androidx.work.OneTimeWorkRequest;
+import androidx.work.Operation;
+import androidx.work.OutOfQuotaPolicy;
 import androidx.work.WorkManager;
 import androidx.work.Worker;
 import androidx.work.WorkerParameters;
@@ -26,33 +30,57 @@ import org.json.JSONException;
 
 import java.io.IOException;
 import java.security.GeneralSecurityException;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.YearMonth;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 
+/** Schedules the two daily alarms and runs the background attendance refresh. */
 public final class ReminderWorker extends Worker {
-    private static final String REFRESH_WORK = "daily-attendance-reminder";
-    private static final String PUNCH_WORK = "workday-punch-reminder";
+    // Periodic work used up to 1.5.12. Alarms replaced it.
+    private static final String LEGACY_REFRESH_WORK = "daily-attendance-reminder";
+    private static final String LEGACY_PUNCH_WORK = "workday-punch-reminder";
+    private static final String USES_ALARMS = "uses_alarms";
+    private static final String SYNC_WORK = "attendance-sync";
     private static final String REFRESH_CHANNEL = "attendance";
     private static final String PUNCH_CHANNEL = "punch_reminder";
     private static final String SCHEDULE_MINUTES = "schedule_minutes";
     private static final String REFRESH_MINUTES = "refresh_minutes";
     private static final String PUNCH_MINUTES = "punch_minutes";
-    private static final String PUNCH_DATE = "punch_date";
+    private static final String REFRESH_DUE = "refresh_due";
+    private static final String PUNCH_DUE = "punch_due";
     private static final int DEFAULT_MINUTES = Overtime.REFRESH_TIME.toSecondOfDay() / 60;
     private static final int DEFAULT_PUNCH_MINUTES = Overtime.PUNCH_REMINDER_TIME.toSecondOfDay() / 60;
+    // With exponential backoff from 10 minutes, the last retry comes about five hours later.
+    private static final int MAX_RETRIES = 5;
+    private static final long AUTO_REFRESH_GAP = TimeUnit.MINUTES.toMillis(30);
     static final String OPEN_TODAY = "local.overtime.OPEN_TODAY";
     static final String OPEN_DATE = "attendance_date";
     static final String LAST_SYNC = "last_sync";
+    private static final String SYNCED_AT = "synced_at";
+    private static final String ATTEMPTED_AT = "attempted_at";
+    private static final String LOGIN_REJECTED = "login_rejected";
     private static final DateTimeFormatter SYNC_TIME = DateTimeFormatter.ofPattern("M月d日 HH:mm");
+
+    private static final class SyncException extends IOException {
+        final boolean retryable;
+
+        SyncException(String message, boolean retryable) {
+            super(message);
+            this.retryable = retryable;
+        }
+    }
+
+    private final CompletableFuture<OaResult> result = new CompletableFuture<>();
 
     public ReminderWorker(@NonNull Context context, @NonNull WorkerParameters parameters) {
         super(context, parameters);
@@ -93,32 +121,77 @@ public final class ReminderWorker extends Worker {
         return settings(context).getInt(PUNCH_MINUTES, DEFAULT_PUNCH_MINUTES);
     }
 
-    static void ensureScheduled(Context context) {
-        boolean migrated = settings(context).contains(REFRESH_MINUTES);
-        if (!migrated) {
-            settings(context).edit().putInt(REFRESH_MINUTES, scheduleMinutes(context)).apply();
+    /**
+     * Sets the next alarms and handles any that came due, including ones the system held back.
+     *
+     * @param refreshing whether the caller is already refreshing, so an overdue refresh needs no work
+     * @return the enqueued background refresh, or null
+     */
+    static synchronized Operation ensureScheduled(Context context, boolean refreshing) {
+        SharedPreferences prefs = settings(context);
+        if (!prefs.contains(USES_ALARMS)) {
+            WorkManager.getInstance(context).cancelUniqueWork(LEGACY_REFRESH_WORK);
+            WorkManager.getInstance(context).cancelUniqueWork(LEGACY_PUNCH_WORK);
+            prefs.edit().putBoolean(USES_ALARMS, true).apply();
         }
-        scheduleRefresh(context, migrated ? ExistingPeriodicWorkPolicy.KEEP : ExistingPeriodicWorkPolicy.UPDATE);
-        if (noticeEnabled(context, true)) {
-            schedulePunch(context, ExistingPeriodicWorkPolicy.KEEP);
+        LocalDate today = Overtime.today();
+        if (!noticeEnabled(context, true)) {
+            cancelAlarm(context, true);
+        } else if (today.equals(advance(context, true)) && !ChinaWorkCalendar.day(today).rest) {
+            notify(context, true, today, "记得检查今日是否打卡~", null);
         }
+        if (!new OaCredentials(context).remembered()) {
+            cancelAlarm(context, false);
+        } else if (advance(context, false) != null && !refreshing) {
+            return enqueueRefresh(context);
+        }
+        return null;
+    }
+
+    /** Sets the next alarm and returns the date of the previous one if its time has passed. */
+    private static LocalDate advance(Context context, boolean punch) {
+        String key = punch ? PUNCH_DUE : REFRESH_DUE;
+        ZonedDateTime now = ZonedDateTime.now(Overtime.ZONE);
+        LocalTime time = time(punch ? punchMinutes(context) : scheduleMinutes(context));
+        long next = (punch ? Overtime.nextPunchReminder(now, time) : Overtime.nextReminder(now, time))
+                .toInstant().toEpochMilli();
+        long due = settings(context).getLong(key, 0);
+        settings(context).edit().putLong(key, next).apply();
+        AlarmManager alarms = context.getSystemService(AlarmManager.class);
+        if (Build.VERSION.SDK_INT < 31 || alarms.canScheduleExactAlarms()) {
+            alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, alarm(context, punch));
+        } else {
+            alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, alarm(context, punch));
+        }
+        return due != 0 && due <= now.toInstant().toEpochMilli()
+                ? Instant.ofEpochMilli(due).atZone(Overtime.ZONE).toLocalDate() : null;
+    }
+
+    private static LocalTime time(int minutes) {
+        return LocalTime.of(minutes / 60, minutes % 60);
+    }
+
+    private static PendingIntent alarm(Context context, boolean punch) {
+        return PendingIntent.getBroadcast(context, punch ? 2 : 1, new Intent(context, AlarmReceiver.class),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    private static void cancelAlarm(Context context, boolean punch) {
+        context.getSystemService(AlarmManager.class).cancel(alarm(context, punch));
+        settings(context).edit().remove(punch ? PUNCH_DUE : REFRESH_DUE).apply();
     }
 
     static void changeTime(Context context, int minutes) {
-        if (minutes == scheduleMinutes(context)) {
-            return;
+        if (minutes != scheduleMinutes(context)) {
+            settings(context).edit().putInt(REFRESH_MINUTES, minutes).remove(REFRESH_DUE).apply();
+            ensureScheduled(context, false);
         }
-        settings(context).edit().putInt(REFRESH_MINUTES, minutes).apply();
-        scheduleRefresh(context, ExistingPeriodicWorkPolicy.UPDATE);
     }
 
     static void changePunchTime(Context context, int minutes) {
-        if (minutes == punchMinutes(context)) {
-            return;
-        }
-        settings(context).edit().putInt(PUNCH_MINUTES, minutes).apply();
-        if (noticeEnabled(context, true)) {
-            schedulePunch(context, ExistingPeriodicWorkPolicy.UPDATE);
+        if (minutes != punchMinutes(context)) {
+            settings(context).edit().putInt(PUNCH_MINUTES, minutes).remove(PUNCH_DUE).apply();
+            ensureScheduled(context, false);
         }
     }
 
@@ -128,90 +201,81 @@ public final class ReminderWorker extends Worker {
 
     static void setNoticeEnabled(Context context, boolean punch, boolean enabled) {
         settings(context).edit().putBoolean(punch ? PUNCH_CHANNEL : REFRESH_CHANNEL, enabled).apply();
-        if (punch) {
-            if (enabled) {
-                schedulePunch(context, ExistingPeriodicWorkPolicy.KEEP);
-            } else {
-                WorkManager.getInstance(context).cancelUniqueWork(PUNCH_WORK);
-                manager(context).cancel(2);
-            }
-        } else if (!enabled) {
-            manager(context).cancel(1);
+        if (!enabled) {
+            manager(context).cancel(punch ? 2 : 1);
         }
+        ensureScheduled(context, false);
     }
 
-    private static androidx.work.Operation scheduleRefresh(Context context, ExistingPeriodicWorkPolicy policy) {
-        int minutes = scheduleMinutes(context);
-        LocalTime time = LocalTime.of(minutes / 60, minutes % 60);
-        ZonedDateTime next = Overtime.nextReminder(ZonedDateTime.now(Overtime.ZONE), time);
-        return schedule(context, REFRESH_WORK, policy, next,
-                new Data.Builder().putInt(SCHEDULE_MINUTES, minutes).build());
+    static Operation enqueueRefresh(Context context) {
+        OneTimeWorkRequest.Builder request = new OneTimeWorkRequest.Builder(ReminderWorker.class)
+                .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.MINUTES);
+        // Before Android 12 expedited work needs a foreground service.
+        if (Build.VERSION.SDK_INT >= 31) {
+            request.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST);
+        }
+        return WorkManager.getInstance(context).enqueueUniqueWork(
+                SYNC_WORK, ExistingWorkPolicy.KEEP, request.build());
     }
 
-    private static androidx.work.Operation schedulePunch(Context context, ExistingPeriodicWorkPolicy policy) {
-        int minutes = punchMinutes(context);
-        LocalTime time = LocalTime.of(minutes / 60, minutes % 60);
-        ZonedDateTime next = Overtime.nextPunchReminder(ZonedDateTime.now(Overtime.ZONE), time);
-        return schedule(context, PUNCH_WORK, policy, next,
-                new Data.Builder().putInt(SCHEDULE_MINUTES, minutes)
-                        .putString(PUNCH_DATE, next.toLocalDate().toString()).build());
+    static void cancelRefresh(Context context) {
+        WorkManager.getInstance(context).cancelUniqueWork(SYNC_WORK);
     }
 
-    private static androidx.work.Operation schedule(Context context, String work, ExistingPeriodicWorkPolicy policy,
-            ZonedDateTime next, Data input) {
-        PeriodicWorkRequest request = new PeriodicWorkRequest.Builder(ReminderWorker.class, 1, TimeUnit.DAYS)
-                .setInputData(input)
-                .setNextScheduleTimeOverride(next.toInstant().toEpochMilli())
-                .build();
-        return WorkManager.getInstance(context).enqueueUniquePeriodicWork(work, policy, request);
+    /** Whether the last scheduled refresh was missed and opening the app may retry it now. */
+    static boolean refreshOverdue(Context context) {
+        SharedPreferences state = state(context);
+        ZonedDateTime now = ZonedDateTime.now(Overtime.ZONE);
+        long lastDue = Overtime.nextReminder(now, time(scheduleMinutes(context))).minusDays(1)
+                .toInstant().toEpochMilli();
+        return !state.getBoolean(LOGIN_REJECTED, false) && state.getLong(SYNCED_AT, 0) < lastDue
+                && Math.abs(System.currentTimeMillis() - state.getLong(ATTEMPTED_AT, 0)) >= AUTO_REFRESH_GAP;
+    }
+
+    static void markAttempt(Context context) {
+        state(context).edit().putLong(ATTEMPTED_AT, System.currentTimeMillis()).apply();
+    }
+
+    /** Stops automatic logins after OA refuses the saved account, until a login succeeds. */
+    static void setLoginRejected(Context context, boolean rejected) {
+        state(context).edit().putBoolean(LOGIN_REJECTED, rejected).apply();
     }
 
     @NonNull
     @Override
     public Result doWork() {
         Context context = getApplicationContext();
-        String punchDate = getInputData().getString(PUNCH_DATE);
-        boolean punch = punchDate != null;
-        int scheduledMinutes = getInputData().getInt(SCHEDULE_MINUTES, -1);
-        if (punch && (!noticeEnabled(context, true) || scheduledMinutes != punchMinutes(context))) {
+        if (!getInputData().getKeyValueMap().isEmpty()) {
+            // Leftover periodic work from an older version.
+            ensureScheduled(context, false);
             return Result.success();
-        }
-        try {
-            (punch ? schedulePunch(context, ExistingPeriodicWorkPolicy.UPDATE)
-                    : scheduleRefresh(context, ExistingPeriodicWorkPolicy.UPDATE)).getResult().get();
-        } catch (InterruptedException stopped) {
-            Thread.currentThread().interrupt();
-            return Result.retry();
-        } catch (ExecutionException error) {
-            Log.e("AttendanceReminder", "Unable to schedule the next reminder", error);
-            return Result.retry();
         }
         LocalDate today = Overtime.today();
-        if (punch) {
-            if (scheduledMinutes == punchMinutes(context)
-                    && today.toString().equals(punchDate) && !ChinaWorkCalendar.day(today).rest) {
-                notify(context, true, today, "记得检查今日是否打卡~", null);
-            }
-            return Result.success();
-        }
-        if (scheduledMinutes != scheduleMinutes(context)) {
-            return Result.success();
-        }
         LocalDate yesterday = today.minusDays(1);
         Records records = new Records(context);
-        String title;
         try {
-            synchronizeOa(context, records, yesterday);
-            title = "昨日考勤更新成功";
-        } catch (IOException error) {
-            saveStatus(context, error.getMessage());
-            title = "昨日考勤更新失败";
-        } catch (InterruptedException stopped) {
-            Thread.currentThread().interrupt();
-            return Result.retry();
+            synchronizeOa(context, records, today, yesterday);
+        } catch (SyncException error) {
+            if (isStopped()) {
+                return Result.retry();
+            }
+            boolean again = error.retryable && getRunAttemptCount() < MAX_RETRIES;
+            saveStatus(context, error.getMessage() + (again ? "（稍后自动重试）" : ""));
+            if (again) {
+                return Result.retry();
+            }
+            notify(context, false, yesterday, "昨日考勤更新失败",
+                    error.getMessage() + "\n" + monthSummary(records, today));
+            return Result.success();
         }
-        notify(context, false, yesterday, title, monthSummary(records, today));
+        notify(context, false, yesterday, "昨日考勤更新成功", monthSummary(records, today));
         return Result.success();
+    }
+
+    @Override
+    public void onStopped() {
+        result.cancel(false);
     }
 
     private static String monthSummary(Records records, LocalDate today) {
@@ -225,10 +289,10 @@ public final class ReminderWorker extends Worker {
                 total += minutes;
             }
         }
-        return "本月时长 " + total / 60 + (total % 60 == 0 ? "" : ".5") + "h/20h";
+        return "本月时长 " + Overtime.duration(total) + " / 20h";
     }
 
-    private void notify(Context context, boolean punch, LocalDate date, String title, String message) {
+    private static void notify(Context context, boolean punch, LocalDate date, String title, String message) {
         if (!noticeEnabled(context, punch) || !allowed(context, punch)) {
             return;
         }
@@ -239,15 +303,17 @@ public final class ReminderWorker extends Worker {
                 .putExtra(OPEN_DATE, (int) date.toEpochDay());
         PendingIntent action = PendingIntent.getActivity(context, id, open,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        Notification notice = new Notification.Builder(context, channel)
+        Notification.Builder notice = new Notification.Builder(context, channel)
                 .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle(title)
                 .setContentText(message)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setContentIntent(action)
-                .setAutoCancel(true)
-                .build();
-        manager.notify(id, notice);
+                .setAutoCancel(true);
+        if (message != null) {
+            notice.setStyle(new Notification.BigTextStyle().bigText(message));
+        }
+        manager.notify(id, notice.build());
     }
 
     static SharedPreferences state(Context context) {
@@ -255,26 +321,38 @@ public final class ReminderWorker extends Worker {
     }
 
     static void saveStatus(Context context, String message) {
-        String time = ZonedDateTime.now(Overtime.ZONE).format(SYNC_TIME);
-        state(context).edit().putString(LAST_SYNC, time + "  " + message).apply();
+        state(context).edit().putString(LAST_SYNC, timed(message)).apply();
     }
 
-    private void synchronizeOa(Context context, Records records, LocalDate yesterday)
-            throws IOException, InterruptedException {
+    static void saveSuccess(Context context, String message) {
+        state(context).edit().putLong(SYNCED_AT, System.currentTimeMillis())
+                .putString(LAST_SYNC, timed(message)).apply();
+    }
+
+    private static String timed(String message) {
+        return ZonedDateTime.now(Overtime.ZONE).format(SYNC_TIME) + "  " + message;
+    }
+
+    private void synchronizeOa(Context context, Records records, LocalDate today, LocalDate yesterday)
+            throws SyncException {
+        if (state(context).getBoolean(LOGIN_REJECTED, false)) {
+            throw new SyncException("OA 登录已失效，请打开考勤统计重新登录", false);
+        }
         OaCredentials credentials = new OaCredentials(context);
         OaCredentials.Account account;
         try {
             account = credentials.read();
         } catch (IOException | GeneralSecurityException | JSONException error) {
-            throw new IOException("无法读取 OA 登录信息，请重新登录", error);
+            throw new SyncException("无法读取 OA 登录信息，请重新登录", false);
         }
         if (account == null) {
-            throw new IOException("请先登录 OA");
+            throw new SyncException("请先登录 OA", false);
         }
+        // Reading the whole period also fills days that earlier refreshes missed.
+        LocalDate from = Overtime.refreshStart(today);
+        LocalDate firstQuery = records.needsBoundaryRepair(from) ? from.minusDays(1) : from;
         Handler main = new Handler(Looper.getMainLooper());
-        CompletableFuture<OaResult> result = new CompletableFuture<>();
         AtomicReference<OaSession> running = new AtomicReference<>();
-        LocalDate firstQuery = records.needsBoundaryRepair(yesterday) ? yesterday.minusDays(1) : yesterday;
         main.post(() -> {
             if (result.isDone()) {
                 return;
@@ -293,31 +371,38 @@ public final class ReminderWorker extends Worker {
                     }
 
                     @Override
-                    public void failure(String message) {
-                        result.completeExceptionally(new IOException(message));
+                    public void failure(String message, boolean loginRejected) {
+                        result.completeExceptionally(new SyncException(message, !loginRejected));
                     }
                 });
                 running.set(session);
                 session.layoutForBackground();
                 session.start(false);
             } catch (IOException error) {
-                result.completeExceptionally(new IOException("无法加载 OA 同步组件", error));
+                result.completeExceptionally(new SyncException("无法加载 OA 同步组件", false));
             }
         });
         try {
             OaResult data = result.get(55, TimeUnit.SECONDS);
             if (!credentials.remembered()) {
-                throw new IOException("OA 已退出登录");
+                throw new SyncException("OA 已退出登录", false);
             }
+            int days = data.apply(records, from, yesterday);
             if (!ChinaWorkCalendar.day(yesterday).rest && !data.punches.containsKey(yesterday)) {
-                throw new IOException("OA 尚未返回昨日考勤");
+                throw new SyncException("OA 尚未返回昨日考勤", true);
             }
-            int days = data.apply(records, yesterday, yesterday);
-            saveStatus(context, data.describeImport(yesterday, yesterday, days, true));
+            saveSuccess(context, data.describeImport(from, yesterday, days, true));
         } catch (ExecutionException error) {
-            throw new IOException(error.getCause().getMessage(), error);
+            Throwable cause = error.getCause();
+            throw cause instanceof SyncException ? (SyncException) cause
+                    : new SyncException("OA 同步未完成", true);
         } catch (TimeoutException error) {
-            throw new IOException("OA 同步超时", error);
+            throw new SyncException("OA 同步超时", true);
+        } catch (CancellationException error) {
+            throw new SyncException("OA 同步被系统中断", true);
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new SyncException("OA 同步被系统中断", true);
         } finally {
             result.cancel(false);
             main.post(() -> {

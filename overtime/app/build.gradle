@@ -10,8 +10,8 @@ android {
         applicationId 'local.overtime'
         minSdk 27
         targetSdk 35
-        versionCode 27
-        versionName '1.5.12'
+        versionCode 29
+        versionName '1.5.14'
     }
 
     buildTypes {
@@ -27,6 +27,7 @@ android {
 }
 
 dependencies {
+    implementation 'androidx.swiperefreshlayout:swiperefreshlayout:1.1.0'
     implementation 'androidx.viewpager:viewpager:1.0.0'
     implementation 'androidx.work:work-runtime:2.10.5'
 }

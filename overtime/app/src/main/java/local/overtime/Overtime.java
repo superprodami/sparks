@@ -43,6 +43,15 @@ final class Overtime {
         return next.isAfter(current) ? current : next;
     }
 
+    /** First day a refresh reads. The last week of a settled period stays included until it is a week old. */
+    static LocalDate refreshStart(LocalDate today) {
+        return start(period(today.minusDays(7)));
+    }
+
+    static String duration(int minutes) {
+        return minutes / 60 + "h" + (minutes % 60 == 0 ? "" : " " + minutes % 60 + "m");
+    }
+
     static int remaining(LocalDate today) {
         return (int) ChronoUnit.DAYS.between(today, end(period(today)));
     }

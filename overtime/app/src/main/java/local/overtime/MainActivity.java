@@ -7,6 +7,7 @@ import android.app.AlertDialog;
 import android.app.DatePickerDialog;
 import android.app.Dialog;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -36,13 +37,13 @@ import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.NumberPicker;
-import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.webkit.CookieManager;
 
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 import androidx.viewpager.widget.PagerAdapter;
 import androidx.viewpager.widget.ViewPager;
 
@@ -77,6 +78,7 @@ public final class MainActivity extends Activity {
     private static final String DATE_KEY = "selectedDay";
     private static final String DETAIL_DATE_KEY = "detailDate";
     private static final String HEATMAP_OFFSET_KEY = "heatmapOffset";
+    private static final String TODAY_KEY = "today";
 
     private static final class MonthStats {
         int minutes;
@@ -88,12 +90,20 @@ public final class MainActivity extends Activity {
     private OaSession oaSession;
     private String oaProgress;
     private LinearLayout root;
+    private FrameLayout home;
     private ScrollView mainScroll;
     private AttendanceHeatmap heatmap;
     private int heatmapOffset;
     private boolean revealDetail;
     private LocalDate selected;
     private LocalDate detailDate;
+    private LocalDate shownToday;
+    // Shows the result when a background refresh finishes while this screen is open.
+    private final SharedPreferences.OnSharedPreferenceChangeListener syncListener = (state, key) -> {
+        if (ReminderWorker.LAST_SYNC.equals(key) && oaSession == null) {
+            runOnUiThread(this::render);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -105,14 +115,42 @@ public final class MainActivity extends Activity {
         if (saved != null) {
             heatmapOffset = saved.getInt(HEATMAP_OFFSET_KEY);
         }
-        handleIntent(getIntent());
+        shownToday = saved == null ? Overtime.today()
+                : LocalDate.parse(saved.getString(TODAY_KEY, Overtime.today().toString()));
+        rollToToday();
+        if (saved == null) {
+            handleIntent(getIntent());
+        }
+    }
+
+    /** Moves "today" and the current period forward if the app stayed open past midnight. */
+    private void rollToToday() {
+        LocalDate today = Overtime.today();
+        if (today.equals(shownToday)) {
+            return;
+        }
+        if (Overtime.period(selected).equals(Overtime.period(shownToday))) {
+            selected = today;
+        }
+        if (detailDate.equals(shownToday)) {
+            detailDate = today;
+        }
+        shownToday = today;
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        updateReminder();
+        rollToToday();
+        ReminderWorker.ensureScheduled(this, refreshIfOverdue());
+        ReminderWorker.state(this).registerOnSharedPreferenceChangeListener(syncListener);
         render();
+    }
+
+    @Override
+    protected void onPause() {
+        ReminderWorker.state(this).unregisterOnSharedPreferenceChangeListener(syncListener);
+        super.onPause();
     }
 
     @Override
@@ -120,6 +158,7 @@ public final class MainActivity extends Activity {
         super.onSaveInstanceState(out);
         out.putString(DATE_KEY, selected.toString());
         out.putString(DETAIL_DATE_KEY, detailDate.toString());
+        out.putString(TODAY_KEY, shownToday.toString());
         out.putInt(HEATMAP_OFFSET_KEY, heatmap == null || !heatmap.isLaidOut()
                 ? heatmapOffset : heatmap.distanceFromEnd());
     }
@@ -127,6 +166,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        rollToToday();
         handleIntent(intent);
     }
 
@@ -163,7 +203,7 @@ public final class MainActivity extends Activity {
         scroll.setFillViewport(true);
         scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         scroll.setBackgroundColor(BG);
-        FrameLayout home = new FrameLayout(this);
+        home = new FrameLayout(this);
         home.setBackgroundColor(BG);
         home.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= 35) {
@@ -177,7 +217,19 @@ public final class MainActivity extends Activity {
         root = column();
         root.setPadding(dp(18), dp(4), dp(18), dp(12));
         scroll.addView(root);
-        home.addView(scroll);
+        SwipeRefreshLayout pull = new SwipeRefreshLayout(this);
+        pull.setColorSchemeColors(GREEN);
+        pull.addView(scroll);
+        pull.setOnRefreshListener(() -> {
+            refreshOa();
+            if (oaSession == null) {
+                pull.setRefreshing(false);
+            }
+        });
+        if (oaSession != null) {
+            pull.post(() -> pull.setRefreshing(true));
+        }
+        home.addView(pull);
         setContentView(home);
         mainScroll = scroll;
         boolean showDetail = revealDetail;
@@ -187,17 +239,14 @@ public final class MainActivity extends Activity {
         LinearLayout header = row();
         addIcon(header, R.drawable.ic_overview_menu, "打开设置侧边栏", this::showSettings);
         header.addView(text("考勤统计", 20, INK, true), weight());
-        root.addView(header);
         if (oaSession != null) {
-            LinearLayout progress = row();
-            ProgressBar spinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
-            progress.addView(spinner, new LinearLayout.LayoutParams(dp(17), dp(17)));
             TextView caption = text(oaProgress, 13, MUTED, false);
-            caption.setPadding(dp(8), 0, 0, 0);
+            caption.setPadding(0, 0, dp(8), 0);
             caption.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-            progress.addView(caption, weight());
-            add(root, progress, 8);
+            header.addView(caption);
         }
+        root.addView(header);
+        addBackgroundGuide();
 
         add(root, periodPager(punches, today, month, current), 8);
         add(root, text("打卡明细", 17, INK, true), 16);
@@ -286,8 +335,17 @@ public final class MainActivity extends Activity {
         body.addView(text("本月加班", 13, MUTED, false));
         LinearLayout metrics = row();
         metrics.setBaselineAligned(false);
-        String hours = Integer.toString(shown.minutes / 60) + (shown.minutes % 60 == 0 ? "" : ".5");
-        TextView amount = overviewValue(shown.days == 0 ? "—" : hours, shown.days == 0 ? "" : "h", 68, GREEN);
+        TextView amount = overviewValue(shown.days == 0 ? "—" : Integer.toString(shown.minutes / 60),
+                shown.days == 0 ? "" : "h", 68, GREEN);
+        if (shown.minutes % 60 != 0) {
+            SpannableString half = new SpannableString("\u00a0" + shown.minutes % 60 + "\u00a0m");
+            half.setSpan(new RelativeSizeSpan(42f / 68), 0, half.length() - 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            half.setSpan(new RelativeSizeSpan(16f / 68), half.length() - 2, half.length(),
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            half.setSpan(new ForegroundColorSpan(MUTED), half.length() - 2, half.length(),
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            amount.append(half);
+        }
         metrics.addView(amount, weight());
 
         if (showCountdown) {
@@ -306,11 +364,11 @@ public final class MainActivity extends Activity {
         String coverage = shown.days == 0 ? "暂无有效打卡" : "已统计 " + shown.days + " 天";
         String dates = dateSpan(Overtime.start(month), Overtime.end(month));
         periodDetail.addView(text(dates + " · " + coverage, 12, MUTED, false), weight());
-        String reference = compactDuration(MONTH_REFERENCE_MINUTES);
+        String reference = Overtime.duration(MONTH_REFERENCE_MINUTES);
         String progressLabel = reference + " 月度参照";
         if (shown.days > 0) {
             int gap = MONTH_REFERENCE_MINUTES - shown.minutes;
-            progressLabel = gap > 0 ? "距 " + reference + " 参照还差 " + compactDuration(gap)
+            progressLabel = gap > 0 ? "距 " + reference + " 参照还差 " + Overtime.duration(gap)
                     : "已达 " + reference + " 参照";
         }
         periodDetail.addView(text(progressLabel, 12, MUTED, false));
@@ -328,7 +386,7 @@ public final class MainActivity extends Activity {
         int quarterNumber = (first.getMonthValue() - 1) / 3 + 1;
         String prefix = "第 " + quarterNumber + " 季度　月均 ";
         SpannableString average = new SpannableString(prefix
-                + (quarterDays == 0 ? "—" : compactDuration(quarterMinutes / 3)));
+                + (quarterDays == 0 ? "—" : Overtime.duration(quarterMinutes / 3)));
         average.setSpan(new RelativeSizeSpan(20f / 13), prefix.length(), average.length(),
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         average.setSpan(new StyleSpan(Typeface.BOLD), prefix.length(), average.length(),
@@ -336,7 +394,7 @@ public final class MainActivity extends Activity {
         TextView quarterAverage = text("", 13, INK, false);
         quarterAverage.setText(average);
         quarter.addView(quarterAverage, weight());
-        String total = "累计 " + (quarterDays == 0 ? "—" : compactDuration(quarterMinutes));
+        String total = "累计 " + (quarterDays == 0 ? "—" : Overtime.duration(quarterMinutes));
         quarter.addView(text(total, 13, MUTED, false));
         card.addView(quarter);
         return card;
@@ -425,6 +483,20 @@ public final class MainActivity extends Activity {
             add(settings, status, 6);
         }
 
+        LinearLayout background = settingsSection(settings, "后台运行");
+        background.addView(settingRow("省电策略", text(BackgroundAccess.restricted(this) ? "去开启无限制" : "无限制",
+                14, GREEN, true), INK, () -> {
+                    drawer.dismiss();
+                    guideBattery();
+                }));
+        if (BackgroundAccess.xiaomi()) {
+            background.addView(settingRow("自启动", text(BackgroundAccess.mayAutoStart(this) ? "已允许" : "去开启",
+                    14, GREEN, true), INK, () -> {
+                        drawer.dismiss();
+                        guideAutoStart();
+                    }));
+        }
+
         LinearLayout notifications = settingsSection(settings, "通知与提醒");
         addScheduleSetting(notifications, false, "昨日考勤更新通知", "自动刷新时间");
         addSettingsDivider(notifications, 0);
@@ -448,6 +520,34 @@ public final class MainActivity extends Activity {
         int width = Math.min(312, getResources().getConfiguration().screenWidthDp - 64);
         window.setLayout(dp(width), LinearLayout.LayoutParams.MATCH_PARENT);
         drawer.show();
+    }
+
+    private void addBackgroundGuide() {
+        boolean restricted = BackgroundAccess.restricted(this);
+        if (!restricted && BackgroundAccess.mayAutoStart(this)) {
+            return;
+        }
+        LinearLayout guide = settingRow(restricted ? "省电策略不是无限制，提醒可能延误" : "未允许自启动，提醒可能不会弹出",
+                text("去开启", 14, GREEN, true), INK, restricted ? this::guideBattery : this::guideAutoStart);
+        guide.setBackground(clickable(PALE, 12));
+        add(root, guide, 4);
+    }
+
+    private void guideBattery() {
+        showGuide("省电策略设为无限制", BackgroundAccess.xiaomi()
+                ? "在接下来的页面选择「无限制」，然后返回。" : "在应用信息里打开电池设置，选择「无限制」，然后返回。",
+                () -> BackgroundAccess.openBattery(this));
+    }
+
+    private void guideAutoStart() {
+        showGuide("允许自启动", "在接下来的列表里找到「考勤统计」，打开右侧开关，然后返回。",
+                () -> BackgroundAccess.openAutoStart(this));
+    }
+
+    private void showGuide(String title, String message, Runnable open) {
+        new AlertDialog.Builder(this).setTitle(title).setMessage(message)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("去开启", (dialog, button) -> open.run()).show();
     }
 
     private void addScheduleSetting(LinearLayout settings, boolean punch, String notice, String schedule) {
@@ -731,10 +831,12 @@ public final class MainActivity extends Activity {
                 .setItems(new String[]{"重新登录", "忘记已保存的账号密码"}, (dialog, option) -> {
                     if (option == 0) {
                         LocalDate today = Overtime.today();
-                        showOaLogin(account -> startOa(account, true, Overtime.start(Overtime.period(today)), today, true));
+                        showOaLogin(account -> startOa(account, true, Overtime.refreshStart(today), today, true, false));
                     } else {
                         credentials.forget();
                         ReminderWorker.state(this).edit().clear().apply();
+                        ReminderWorker.cancelRefresh(this);
+                        updateReminder();
                         CookieManager.getInstance().removeAllCookies(removed -> CookieManager.getInstance().flush());
                         android.webkit.WebStorage.getInstance().deleteAllData();
                         render();
@@ -744,7 +846,24 @@ public final class MainActivity extends Activity {
 
     private void refreshOa() {
         LocalDate today = Overtime.today();
-        syncOa(Overtime.start(Overtime.period(today)), today, true);
+        syncOa(Overtime.refreshStart(today), today, true);
+    }
+
+    /** Refreshes quietly when the scheduled refresh was missed. Returns whether a refresh is running here. */
+    private boolean refreshIfOverdue() {
+        if (oaSession == null && !OaSession.busy() && ReminderWorker.refreshOverdue(this)) {
+            try {
+                OaCredentials.Account account = credentials.read();
+                if (account != null) {
+                    ReminderWorker.markAttempt(this);
+                    LocalDate today = Overtime.today();
+                    startOa(account, false, Overtime.refreshStart(today), today, true, true);
+                }
+            } catch (IOException | GeneralSecurityException | JSONException error) {
+                // A manual refresh explains this and offers a new login.
+            }
+        }
+        return oaSession != null;
     }
 
     private void showOaImport() {
@@ -768,13 +887,17 @@ public final class MainActivity extends Activity {
         if (oaSession != null) {
             return;
         }
-        Consumer<OaCredentials.Account> login = account -> startOa(account, true, from, through, refresh);
+        if (OaSession.busy()) {
+            showNotice("后台正在更新考勤，完成后会自动显示");
+            return;
+        }
+        Consumer<OaCredentials.Account> login = account -> startOa(account, true, from, through, refresh, false);
         try {
             OaCredentials.Account account = credentials.read();
             if (account == null) {
                 showOaLogin(login);
             } else {
-                startOa(account, false, from, through, refresh);
+                startOa(account, false, from, through, refresh, false);
             }
         } catch (IOException | GeneralSecurityException | JSONException error) {
             new AlertDialog.Builder(this).setTitle("无法读取已保存的 OA 登录信息")
@@ -784,7 +907,7 @@ public final class MainActivity extends Activity {
     }
 
     private void startOa(OaCredentials.Account account, boolean remember, LocalDate from, LocalDate through,
-            boolean refresh) {
+            boolean refresh, boolean automatic) {
         try {
             LocalDate firstQuery = records.needsBoundaryRepair(from) ? from.minusDays(1) : from;
             OaSession session = new OaSession(getApplicationContext(), account, firstQuery, through, new OaSession.Listener() {
@@ -805,20 +928,37 @@ public final class MainActivity extends Activity {
 
                 @Override
                 public void success(OaResult result) {
-                    oaSession = null;
                     int days = result.apply(records, from, through);
                     String message = result.describeImport(from, through, days, refresh);
-                    ReminderWorker.state(MainActivity.this).edit().putString(ReminderWorker.LAST_SYNC, message).apply();
-                    selected = through;
+                    if (refresh) {
+                        ReminderWorker.saveSuccess(MainActivity.this, message);
+                        ReminderWorker.cancelRefresh(MainActivity.this);
+                    } else {
+                        ReminderWorker.saveStatus(MainActivity.this, message);
+                        selected = through;
+                    }
+                    oaSession = null;
                     render();
-                    showSyncResult(message);
+                    showNotice(message);
                 }
 
                 @Override
-                public void failure(String error) {
+                public void failure(String error, boolean loginRejected) {
+                    boolean retry = automatic && !loginRejected;
+                    ReminderWorker.saveStatus(MainActivity.this, error + (retry ? "（稍后自动重试）" : ""));
                     oaSession = null;
                     render();
-                    showOaError(error);
+                    if (retry) {
+                        ReminderWorker.enqueueRefresh(MainActivity.this);
+                        showNotice("自动刷新未完成，稍后会重试");
+                    } else if (loginRejected) {
+                        new AlertDialog.Builder(MainActivity.this).setTitle("OA 登录失败").setMessage(error)
+                                .setNegativeButton("取消", null)
+                                .setPositiveButton("重新登录", (dialog, button) -> showOaLogin(retyped ->
+                                        startOa(retyped, true, from, through, refresh, false))).show();
+                    } else {
+                        showOaError(error);
+                    }
                 }
             });
             oaProgress = refresh ? "正在刷新 OA…" : "正在导入 OA…";
@@ -837,9 +977,7 @@ public final class MainActivity extends Activity {
     }
 
     private void updateReminder() {
-        if (credentials.remembered() || ReminderWorker.allowed(this)) {
-            ReminderWorker.ensureScheduled(this);
-        }
+        ReminderWorker.ensureScheduled(this, oaSession != null);
     }
 
     private void notificationSettings() {
@@ -871,25 +1009,12 @@ public final class MainActivity extends Activity {
         return PunchTime.display(minutes);
     }
 
-    static String duration(int minutes) {
-        return minutes / 60 + " 小时" + (minutes % 60 == 0 ? "" : " 30 分");
-    }
-
-    private static String compactDuration(int minutes) {
-        int remainder = minutes % 60;
-        String hours = Integer.toString(minutes / 60);
-        if (remainder == 30) {
-            return hours + ".5h";
-        }
-        return hours + "h" + (remainder == 0 ? "" : " " + remainder + "m");
-    }
-
     private static String dateSpan(LocalDate from, LocalDate to) {
         return from.format(DATE_SHORT) + "–" + to.format(DATE_SHORT);
     }
 
-    private void showSyncResult(String message) {
-        FrameLayout home = (FrameLayout) mainScroll.getParent();
+    private void showNotice(String message) {
+        FrameLayout home = this.home;
         TextView notice = text(message, 14, WHITE, false);
         notice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         notice.setGravity(Gravity.CENTER);

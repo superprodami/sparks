@@ -141,7 +141,7 @@ final class AttendanceHeatmap extends LinearLayout {
             return "无";
         }
         if (minutes >= 0) {
-            return MainActivity.duration(minutes);
+            return Overtime.duration(minutes);
         }
         return punch.departure >= 0 && punch.departure < punch.arrival ? "时间待核对" : "待补录";
     }

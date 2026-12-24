@@ -11,6 +11,7 @@ import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -41,7 +42,7 @@ final class OaSession {
         void status(String message);
         void authenticated();
         void success(OaResult result);
-        void failure(String message);
+        void failure(String message, boolean loginRejected);
     }
 
     private final WebView view;
@@ -62,6 +63,7 @@ final class OaSession {
     private final Runnable poll = this::check;
     private OaCredentials.Account account;
     private long deadline;
+    private boolean newLogin;
     private boolean loaded;
     private boolean submitted;
     private boolean portalOpened;
@@ -140,6 +142,13 @@ final class OaSession {
                     }
                 }
             }
+
+            @Override
+            public boolean onRenderProcessGone(WebView webView, RenderProcessGoneDetail detail) {
+                // Without this the system ends the whole app along with the page.
+                fail("OA 页面被系统关闭，请重新刷新。");
+                return true;
+            }
         });
     }
 
@@ -147,10 +156,15 @@ final class OaSession {
         return view;
     }
 
+    static boolean busy() {
+        return active != null;
+    }
+
     void start(boolean newLogin) {
+        this.newLogin = newLogin;
         if (active != null) {
             destroyView();
-            listener.failure("已有一次 OA 同步正在进行。");
+            listener.failure("已有一次 OA 同步正在进行。", false);
             return;
         }
         active = this;
@@ -290,7 +304,7 @@ final class OaSession {
                 view.evaluateJavascript("(() => document.querySelector('.lui_login_message_div.tip_message')"
                         + "?.textContent.trim() || '')()", response -> {
                     if (!"\"\"".equals(response) && !"null".equals(response)) {
-                        fail("OA 未接受这次登录，请核对账号、密码或查看登录页。");
+                        rejectLogin();
                     }
                 });
             }
@@ -333,6 +347,7 @@ final class OaSession {
             authenticated = true;
             account = null;
             CookieManager.getInstance().flush();
+            ReminderWorker.setLoginRejected(view.getContext(), false);
             listener.authenticated();
         }
     }
@@ -459,7 +474,17 @@ final class OaSession {
     private void fail(String message) {
         if (active == this) {
             close();
-            listener.failure(message);
+            listener.failure(message, false);
+        }
+    }
+
+    private void rejectLogin() {
+        if (active == this) {
+            if (!newLogin) {
+                ReminderWorker.setLoginRejected(view.getContext(), true);
+            }
+            close();
+            listener.failure("OA 未接受这次登录，请核对账号和密码。", true);
         }
     }
 
