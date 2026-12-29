@@ -24,8 +24,10 @@ class Receiver {
  static CryptographicKey key;
  static RfcommServiceProvider provider;
  static StreamSocketListener listener;
- static int busy;
- static void Log(string msg){File.AppendAllText(Path.Combine(root,"status.log"),DateTime.Now+" "+msg+Environment.NewLine);}
+ static int busy,clients;
+ static volatile int tcpPort;
+ static readonly object logLock=new object();
+ static void Log(string msg){lock(logLock)File.AppendAllText(Path.Combine(root,"status.log"),DateTime.Now+" "+msg+Environment.NewLine);}
  static byte[] RandomBytes(int n){var b=new byte[n];using(var rng=RandomNumberGenerator.Create())rng.GetBytes(b);return b;}
  static byte[] Read(Stream s,int count){
    var b=new byte[count];int offset=0;
@@ -86,44 +88,69 @@ class Receiver {
    if(bitmap!=null)clip.SetImage(bitmap);
    Clipboard.SetDataObject(clip,true);
  }
- static void Receive(StreamSocket socket){
-   using(socket)
-   using(var timeout=new Timer(_=>socket.Dispose(),null,12000,Timeout.Infinite))
-   using(var input=socket.InputStream.AsStreamForRead())
-   using(var output=socket.OutputStream.AsStreamForWrite()){
-     var nonce=Read(input,16);
-     var challenge=RandomBytes(16);
-     var ip=Wifi();TcpListener server=null;TcpClient client=null;
+ // Both transports speak the same protocol. Bluetooth also tells the phone where the TCP port is.
+ static void Receive(Stream input,Stream output,Action close,string via){
+   using(var timeout=new Timer(_=>close(),null,12000,Timeout.Infinite)){
+     byte[] challenge=RandomBytes(16),mode;
      try{
-       int port=0;
-       if(ip!=null){server=new TcpListener(ip,0);server.Start(1);port=((IPEndPoint)server.LocalEndpoint).Port;}
-       Send(output,Seal(challenge.Concat((ip??IPAddress.Any).GetAddressBytes()).Concat(new[]{(byte)(port>>8),(byte)port}).ToArray(),nonce));
-       var mode=Open(Read(input,29),challenge)[0];
+       var nonce=Read(input,16);
+       var ip=Wifi()??IPAddress.Any;int port=tcpPort;
+       Send(output,Seal(challenge.Concat(ip.GetAddressBytes()).Concat(new[]{(byte)(port>>8),(byte)port}).ToArray(),nonce));
+       mode=Read(input,29);
+     }catch(IOException){return;}         // The phone picked another route.
+     catch(ObjectDisposedException){return;}
+     Open(mode,challenge);
+     if(Interlocked.Exchange(ref busy,1)!=0)throw new IOException("Another transfer is running");
+     try{
        timeout.Change(240000,Timeout.Infinite);
-       Stream src=input;
-       if(mode==1){
-         // The Bluetooth message can overtake the final TCP handshake packet.
-         for(int i=0;server!=null&&!server.Pending()&&i<100;i++)Thread.Sleep(50);
-         if(server==null||!server.Pending())throw new IOException("TCP not connected");
-         client=server.AcceptTcpClient();client.ReceiveTimeout=15000;src=client.GetStream();
-       }
-       if(server!=null)server.Stop();
-       int length=IPAddress.NetworkToHostOrder(BitConverter.ToInt32(Read(src,4),0));
+       var watch=System.Diagnostics.Stopwatch.StartNew();
+       int length=IPAddress.NetworkToHostOrder(BitConverter.ToInt32(Read(input,4),0));
        if(length<32||length>104857628)throw new InvalidDataException();
-       byte[] plain=Open(Read(src,length),challenge.Concat(new byte[]{1}).ToArray());
+       byte[] plain=Open(Read(input,length),challenge.Concat(new byte[]{1}).ToArray());
+       long received=watch.ElapsedMilliseconds;
        Exception failure=null;
        var t=new Thread(()=>{try{Put(plain);}catch(Exception e){failure=e;}});
        t.SetApartmentState(ApartmentState.STA);t.Start();t.Join();
        if(failure!=null)throw failure;
-       Log((mode==1?"WiFi":"Bluetooth")+" clipboard OK "+plain.Length);
        Send(output,Seal(new byte[]{1},challenge.Concat(new byte[]{2}).ToArray()));
-     }finally{if(client!=null)client.Close();if(server!=null)server.Stop();}
+       Log(via+" clipboard OK "+plain.Length+" bytes, receive "+received+" ms, clipboard "+(watch.ElapsedMilliseconds-received)+" ms");
+     }finally{Interlocked.Exchange(ref busy,0);}
    }
  }
  static void OnConnection(StreamSocketListener s,StreamSocketListenerConnectionReceivedEventArgs e){
    var socket=e.Socket;
-   if(Interlocked.Exchange(ref busy,1)!=0){socket.Dispose();return;}
-   Task.Run(()=>{try{Receive(socket);}catch(Exception ex){Log(ex.ToString());}finally{Interlocked.Exchange(ref busy,0);}});
+   Task.Run(()=>{
+     try{
+       using(socket)
+       using(var input=socket.InputStream.AsStreamForRead())
+       using(var output=socket.OutputStream.AsStreamForWrite())
+         Receive(input,output,()=>socket.Dispose(),"Bluetooth");
+     }catch(Exception ex){Log(ex.ToString());}
+   });
+ }
+ static void TcpLoop(){
+   while(true){
+     TcpListener server=null;
+     try{
+       try{server=new TcpListener(IPAddress.Any,53462);server.Start();}
+       catch(SocketException){server=new TcpListener(IPAddress.Any,0);server.Start();}
+       tcpPort=((IPEndPoint)server.LocalEndpoint).Port;
+       while(true){
+         var client=server.AcceptTcpClient();
+         if(Interlocked.Increment(ref clients)>16){Interlocked.Decrement(ref clients);client.Close();continue;}
+         Task.Run(()=>{
+           try{
+             using(client){
+               client.NoDelay=true;client.ReceiveTimeout=15000;client.SendTimeout=15000;
+               var stream=client.GetStream();
+               Receive(stream,stream,()=>client.Close(),"WiFi");
+             }
+           }catch(Exception ex){Log(ex.ToString());}
+           finally{Interlocked.Decrement(ref clients);}
+         });
+       }
+     }catch(Exception ex){tcpPort=0;Log("TCP listener: "+ex.Message);if(server!=null)server.Stop();Thread.Sleep(5000);}
+   }
  }
  static bool BluetoothOn(){
    try{
@@ -150,6 +177,7 @@ class Receiver {
      if(!first)return;
      var bytes=ProtectedData.Unprotect(File.ReadAllBytes(Path.Combine(root,"pair.bin")),null,DataProtectionScope.CurrentUser);
      key=SymmetricKeyAlgorithmProvider.OpenAlgorithm(SymmetricAlgorithmNames.AesGcm).CreateSymmetricKey(bytes.AsBuffer());
+     new Thread(TcpLoop){IsBackground=true}.Start();
      // The RFCOMM registration does not survive Bluetooth off/on or sleep, so watch for both.
      bool running=false,restart=false;
      var last=DateTime.UtcNow;

@@ -2,8 +2,8 @@
 
 在手机相册选中图片，点「分享 → 发到电脑」，回到电脑直接 `Ctrl+V`。
 
-- 手机每次分享时通过蓝牙询问电脑当前的 Wi‑Fi 地址，两边换 IP 都不用重新设置。
-- 图片优先走局域网 Wi‑Fi，电脑连着手机热点时也可以直连，连不上时自动改用蓝牙。
+- 手机记住电脑最近用过的地址，分享时直接走局域网 Wi‑Fi 或手机热点。
+- 电脑换了 IP 时自动通过蓝牙查到新地址，不用重新设置。网络不通时直接用蓝牙传。
 - 不经过云端，手机端不常驻后台，也不依赖 LocalSend。
 - 传输内容用配对时生成的密钥加密（AES-GCM）。
 
@@ -11,13 +11,14 @@
 
 - Windows 11，带蓝牙。
 - Android 12 或更高版本。
-- 双方蓝牙保持开启。
+- 双方蓝牙保持开启，首次使用和换 IP 后要靠它找电脑。
+- 如果 Windows 防火墙询问，允许 `PhotoDrop.exe` 接收连接（TCP 53462）。
 
 在 Windows 11 和小米 14（Android 15）上使用。
 
 ## 安装
 
-1. 从 [Releases](https://github.com/superprodami/sparks/releases/tag/photodrop-v1.0) 下载 `PhotoDrop-1.0.zip` 并解压。
+1. 从 [Releases](https://github.com/superprodami/sparks/releases/tag/photodrop-v1.1) 下载 `PhotoDrop-1.1.zip` 并解压。
 2. 准备好 [adb](https://developer.android.com/tools/releases/platform-tools)，手机打开 USB 调试并连接电脑。
 3. 在解压后的目录运行：
 
