@@ -91,14 +91,23 @@ public class Share extends Activity {
     for(Network net:cm.getAllNetworks()){
       NetworkCapabilities cap=cm.getNetworkCapabilities(net);
       if(cap==null||!cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)||cap.hasTransport(NetworkCapabilities.TRANSPORT_VPN))continue;
-      Socket s=new Socket();
-      try{
-        net.bindSocket(s);
-        s.connect(new InetSocketAddress(InetAddress.getByAddress(Arrays.copyOfRange(info,16,20)),port),1600);
-        return s;
-      }catch(IOException e){try{s.close();}catch(IOException close){e.addSuppressed(close);}android.util.Log.i("PhotoDrop","WiFi unavailable",e);}
+      Socket s=connect(net,info,port);
+      if(s!=null)return s;
     }
-    return null;
+    // When the PC joins this phone's hotspot, Android exposes no Network object for that link.
+    return connect(null,info,port);
+  }
+  Socket connect(Network net,byte[] info,int port){
+    Socket s=new Socket();
+    try{
+      if(net!=null)net.bindSocket(s);
+      s.connect(new InetSocketAddress(InetAddress.getByAddress(Arrays.copyOfRange(info,16,20)),port),1600);
+      return s;
+    }catch(IOException e){
+      try{s.close();}catch(IOException close){e.addSuppressed(close);}
+      android.util.Log.i("PhotoDrop","WiFi unavailable",e);
+      return null;
+    }
   }
   String send(byte[] bytes)throws Exception{
     BluetoothAdapter a=getSystemService(BluetoothManager.class).getAdapter();
