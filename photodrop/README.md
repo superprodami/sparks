@@ -15,31 +15,23 @@
 
 在 Windows 11 和小米 14（Android 15）上使用。
 
-## 构建
-
-需要 JDK 17 或更高版本、Android SDK 35、Build Tools 35.0.0，以及 .NET Framework 4.5.1 或更高版本的 Developer Pack。设置 `JAVA_HOME` 和 `ANDROID_HOME` 后，在本目录用 Windows PowerShell 运行：
-
-```powershell
-.\windows\build.ps1
-.\android\build.ps1
-```
-
-首次构建电脑端时会从 NuGet 下载 Windows SDK Contracts。
-
 ## 安装
 
-手机打开 USB 调试并连接电脑，然后运行：
+1. 从 [Releases](https://github.com/superprodami/sparks/releases/tag/photodrop-v1.0) 下载 `PhotoDrop-1.0.zip` 并解压。
+2. 准备好 [adb](https://developer.android.com/tools/releases/platform-tools)，手机打开 USB 调试并连接电脑。
+3. 在解压后的目录运行：
 
 ```powershell
-.\install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-脚本会安装两端、生成配对密钥，并让接收端在登录时自动启动。数据线只在安装时使用。
+脚本会安装两端、生成配对密钥，并让接收端在登录时自动启动。数据线只在安装时使用。首次分享时允许「附近的设备」权限。
 
 - `-InstallDir`：接收端的安装目录，默认 `%LOCALAPPDATA%\PhotoDrop`。
 - `-Adb`：`adb.exe` 的路径，默认从 `PATH` 查找。
 - `-SkipPhone`：只更新电脑端。
 
+相册的分享栏里应用较多时，「发到电脑」第一次可能排在后面，向左滑动就能找到。
 ## 说明
 
 - 单张图片可以直接粘贴到聊天窗口或文档，也可以粘贴成文件。多张图片以文件列表的形式粘贴。
@@ -52,3 +44,16 @@
 ## 卸载
 
 在手机上卸载「发到电脑」。在电脑上结束 `PhotoDrop.exe`，删除安装目录和「启动」文件夹（`shell:startup`）中的 `PhotoDrop.lnk`。
+
+## 构建
+
+需要 JDK 17 或更高版本、Android SDK 35、Build Tools 35.0.0，以及 .NET Framework 4.5.1 或更高版本的 Developer Pack。设置 `JAVA_HOME` 和 `ANDROID_HOME` 后，在本目录用 Windows PowerShell 运行：
+
+```powershell
+.\windows\build.ps1
+.\android\build.ps1
+```
+
+首次构建电脑端时会从 NuGet 下载 Windows SDK Contracts。
+
+构建完成后，在本目录运行 `install.ps1` 即可安装。
