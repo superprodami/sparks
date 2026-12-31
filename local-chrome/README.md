@@ -36,4 +36,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$dir\install.ps1"
 - **日常窗口**　在 Chrome 打开 `chrome://inspect/#remote-debugging`，开启远程调试。让 Claude「调用 chrome_tabs 列出已打开的网页」，在 Chrome 中确认连接。授权后插件可访问该浏览器会话中的已登录页面。用完可关闭远程调试。
 - **专用窗口**　让 Claude「调用 chrome_open，用专用窗口打开 https://example.com」。无需开启日常 Chrome 的远程调试，登录状态独立。
 
+读取页面时会隐藏密码框的内容。截图不做遮挡，网页上点了“显示密码”时，截图仍会包含明文。
+
 插件支持读取页面、截图、填表、处理弹窗、上传附件和保存下载。安装不会迁移其他电脑的登录状态或 Cage 授权。
