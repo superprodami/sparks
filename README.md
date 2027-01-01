@@ -12,6 +12,7 @@
 | [USEC 右键菜单](usec-right-click/) | 在 Nautilus 中为 SVN 更新、提交和日常编辑切换明文或密文模式 | [Ubuntu 20.04 安装说明](usec-right-click/#安装) |
 | [发到电脑（PhotoDrop）](photodrop/) | 在手机上分享图片，电脑直接 `Ctrl+V` 粘贴 | [Windows + Android 1.1](https://github.com/superprodami/sparks/releases/tag/photodrop-v1.1) |
 | [本机 Chrome](local-chrome/) | 让 Cage 操作已打开的 Chrome 网页或专用窗口 | [Windows 安装说明](local-chrome/#安装) |
+| [ok-use 桌面控制](ok-use/) | 让 Cage 通过 ok-use 操作 Windows 窗口 | [Windows 安装说明](ok-use/#安装) |
 
 ## 常用软件与教程
 

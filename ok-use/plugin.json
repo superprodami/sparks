@@ -1,0 +1,10 @@
+{
+  "name":"ok-use","displayName":"ok-use 桌面控制","version":"1.0.0",
+  "description":"通过原生 ok-use 操作 Windows 窗口。优先使用控件读取、后台输入和批量操作。管理员权限由用户在面板中设置。",
+  "icon":"icon.svg","engines":{"cage":">=0.2.9"},"kind":"host","platforms":["windows"],
+  "permissions":["screen","input","commands","files","network"],
+  "contributes":{
+    "mcpServers":[{"id":"ok-use","command":["OK_USE_PYTHON","-I","cage_stdio.py"]}],
+    "views":[{"id":"panel","title":"ok-use 桌面控制","icon":"icon.svg","entry":"view/index.html","server":"ok-use"}]
+  }
+}

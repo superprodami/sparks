@@ -1,0 +1,14 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ok-use 桌面控制</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:var(--paper,#fafafa);color:var(--ink,#202522);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}main{max-width:550px;margin:auto;padding:24px 18px}header,section,footer{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}h1{font-size:23px;letter-spacing:-.6px;margin:0}h2{font-size:15px;margin:24px 0 9px}small,p{font-size:13px;color:var(--muted,#626c67);margin:4px 0}section{margin:16px 0;padding:13px;background:var(--chrome,#eef2ef);border-radius:12px}button,label{cursor:pointer;border:1px solid var(--line,#cdd6d1);border-radius:10px;background:transparent;color:inherit;font:inherit;padding:7px 13px}label{display:flex;align-items:baseline;gap:9px;margin:8px 0;padding:12px}input{accent-color:#17836b;margin:0}label:has(:checked){border-color:#259b80;background:#209a8010}small{display:block}button:hover{background:var(--hover,#8882)}button:disabled{opacity:.48;cursor:default}#save{background:#126653;color:white;border:none}footer{margin:17px 0}#msg{overflow-wrap:anywhere;color:inherit}#msg.bad{color:var(--danger,#c54a28)}details{margin-top:22px}summary{cursor:pointer}code{overflow-wrap:anywhere;user-select:all;font-size:12px}
+</style><main>
+<header><h1>ok-use</h1><button id="refresh">刷新状态</button></header>
+<section><strong id="state">正在连接…</strong><span id="version"></span></section>
+<h2>管理员权限</h2><p>Claude 和 Codex 共用此设置。</p>
+<label><input type="radio" name="mode" value="off"><span>关闭<small>以普通用户身份运行，拒绝管理员请求。</small></span></label>
+<label><input type="radio" name="mode" value="prompt"><span>每次询问<small>每条管理员命令或提权启动都由你在 Windows 中单次批准。无法控制已提权的窗口。</small></span></label>
+<label><input type="radio" name="mode" value="full"><span>始终授权<small>安装官方计划任务。所有指令都可用管理员权限执行，同一用户下的其他程序也能使用此权限。</small></span></label>
+<footer><span id="mode">待读取配置</span><button id="save" disabled>应用设置</button></footer>
+<p id="msg" role="status"></p>
+<details><summary>连接与恢复</summary><p>切换完整权限后，重新连接 Claude 和 Codex。若取消了 UAC 或服务断开，请用 Windows PowerShell 检查配置和计划任务。</p><code id="status"></code><p>也可以复制以下命令，手动应用上方所选模式。设置会同步官方 Codex 配置和 Skill，保留内置工具，关闭自动更新和工具自动批准。</p><code id="manual"></code></details>
+</main><script src="app.js"></script></html>
