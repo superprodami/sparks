@@ -1,7 +1,7 @@
 {
   "name": "local-chrome",
   "displayName": "本机 Chrome",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "description": "操作本机 Chrome 已打开的网页或专用窗口。日常窗口需在 chrome://inspect/#remote-debugging 开启远程调试并批准连接，可沿用已有登录。",
   "icon": "icon.svg",
   "engines": { "cage": ">=0.2.9" },

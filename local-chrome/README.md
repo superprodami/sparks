@@ -17,7 +17,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\local-chrome\install.p
 ```powershell
 $dir = New-Item -ItemType Directory -Path "$env:TEMP\local-chrome-$([guid]::NewGuid())"
 $base = 'https://raw.githubusercontent.com/superprodami/sparks/main/local-chrome'
-foreach ($file in 'install.ps1','plugin.json','package.json','package-lock.json','server.mjs','icon.svg') {
+foreach ($file in 'install.ps1','plugin.json','package.json','package-lock.json','server.mjs','approve.py','icon.svg') {
     Invoke-WebRequest -UseBasicParsing "$base/$file" -OutFile "$dir\$file" -ErrorAction Stop
 }
 Get-Content "$dir\install.ps1"
@@ -34,6 +34,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$dir\install.ps1"
 保存工作后重启 Cage，在插件面板确认「本机 Chrome」已启用，按需授权。
 
 - **日常窗口**　在 Chrome 打开 `chrome://inspect/#remote-debugging`，开启远程调试。让 Claude「调用 chrome_tabs 列出已打开的网页」，在 Chrome 中确认连接。授权后插件可访问该浏览器会话中的已登录页面。用完可关闭远程调试。
+- **自动确认**　同时装有 [ok-use 插件](../ok-use/) 时，插件会替你点掉自己发起连接时的 Chrome 确认窗口，首次连接需要几秒。每次连接最多点一次，但如果其他程序恰好同时请求连接，也可能被放行。不想自动确认时，删除插件目录中的 `approve.py`。
 - **专用窗口**　让 Claude「调用 chrome_open，用专用窗口打开 https://example.com」。无需开启日常 Chrome 的远程调试，登录状态独立。
 
 读取页面时会隐藏密码框的内容。截图不做遮挡，网页上点了“显示密码”时，截图仍会包含明文。

@@ -17,7 +17,7 @@ $npm = Join-Path (Split-Path $node) 'npm.cmd'
 Write-Host "Using $node"
 $stage = Join-Path $env:USERPROFILE ('.claude-cage\local-chrome-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $stage | Out-Null
-foreach ($file in 'package.json','package-lock.json','server.mjs','icon.svg') {
+foreach ($file in 'package.json','package-lock.json','server.mjs','approve.py','icon.svg') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $stage
 }
 Push-Location $stage

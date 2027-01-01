@@ -1,9 +1,10 @@
 import { chromium } from 'playwright-core';
 import { createInterface } from 'node:readline';
-import { mkdir, stat, mkdtemp } from 'node:fs/promises';
+import { mkdir, stat, mkdtemp, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { existsSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const str = description => ({type:'string', description});
@@ -65,15 +66,29 @@ function watch(ctx) {
     for(const [id,p] of pages) if(p.context()===ctx){pages.delete(id); dialogs.delete(id)}
   });
 }
+// Answers Chrome's remote-debugging prompt for our own connection, using the Python of the ok-use plugin next to
+// this one. Without that plugin the user presses Allow.
+async function startApprover() {
+  let python;
+  try { python=JSON.parse(await readFile(path.join(import.meta.dirname,'..','ok-use','plugin.json'),'utf8')).contributes.mcpServers[0].command[0] }
+  catch { return }
+  if(!existsSync(python)) return;
+  const child=spawn(python,['-X','utf8',path.join(import.meta.dirname,'approve.py')],{stdio:['pipe','pipe','inherit'],windowsHide:true});
+  child.stdin.on('error',()=>{});
+  const ready=new Promise(resolve=>{child.stdout.once('data',resolve); child.once('exit',resolve); child.once('error',resolve)});
+  await Promise.race([ready,delay(8000,undefined,{ref:false})]);
+  return child;
+}
 async function attach() {
   if(daily) return;
   if(!existsSync(path.join(process.env.LOCALAPPDATA,'Google','Chrome','User Data','DevToolsActivePort')))
     return '请打开日常 Chrome，在 chrome://inspect/#remote-debugging 启用远程调试，再调用 chrome_tabs 并确认浏览器连接。专用窗口仍可使用。';
   let browser;
+  const approver=await startApprover();
   try { browser=await chromium.connectOverCDP('remote-debugging://chrome',{noDefaults:true,timeout:30000}) }
   catch(e) {
     return '未能连接日常 Chrome。请确认它正在运行、已在 chrome://inspect/#remote-debugging 启用远程调试，并在 Chrome 中允许连接，再调用 chrome_tabs。专用窗口仍可使用。原因：'+e.message.split('\n')[0];
-  }
+  } finally { approver?.stdin.end() }
   daily=browser.contexts()[0];
   watch(daily);
 }
@@ -240,7 +255,7 @@ for await(const line of createInterface({input:process.stdin})){
   if(id===undefined) continue;
   try {
     let result;
-    if(method==='initialize') result={protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'local-chrome',version:'1.1.2'}};
+    if(method==='initialize') result={protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'local-chrome',version:'1.1.3'}};
     else if(method==='tools/list') result={tools};
     else if(method==='ping') result={};
     else if(method==='tools/call'){
